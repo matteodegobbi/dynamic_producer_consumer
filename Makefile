@@ -1,25 +1,31 @@
-# Compiler and flags
 CC = gcc
 CFLAGS = -Wall -O2 -pthread
+LDFLAGS = -lm
 
-# Sources and target
 SRC = main.c
 TARGET = main
+CAUCHY_TARGET = cauchy_main
 
-# Default target
-all: $(TARGET)
+all: $(TARGET) $(CAUCHY_TARGET)
 
-# Build the main binary
+
 $(TARGET): $(SRC)
-	$(CC) $(CFLAGS) -o $(TARGET) $(SRC)
+	$(CC) $(CFLAGS) -o $(TARGET) $(SRC) $(LDFLAGS)
 
-# Run and plot target
+$(CAUCHY_TARGET): $(SRC)
+	$(CC) $(CFLAGS) -DCAUCHY -o $(CAUCHY_TARGET) $(SRC) $(LDFLAGS)
+
 run-and-plot: $(TARGET)
 	@echo "Running ./main..."
-	@timeout 10s ./main 100000 || true
+	@timeout 20s ./main 100000 || true
 	@echo "Finished or terminated ./main. Now plotting..."
 	@python plot_utilization.py
 
-# Clean build files
+cauchy-run-and-plot: $(CAUCHY_TARGET)
+	@echo "Running ./main..."
+	@timeout 20s ./cauchy_main 100000 || true
+	@echo "Finished or terminated ./main. Now plotting..."
+	@python plot_utilization.py
+
 clean:
 	rm -f $(TARGET) *.o buff_util.csv

@@ -4,93 +4,114 @@
 #include <stdlib.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <math.h>
 
+// rate at which the actor updates the producer's rate
+// set too low --> interferes with producer's lock
+// set too high --> control is too slow and buffer is empty or full
+#define ACTOR_DELAY 5000
 
 pthread_mutex_t mutex;
 pthread_cond_t is_space_left, is_data_left;
 
 // shared buffer between producer and consumer
 // is allocated dynamically in the main according to CLI argument
-//to be able to test the effect of different buffer sizes
+// to be able to test the effect of different buffer sizes
 int *buffer;
-int buffer_size;
+int buffer_size; // read from argv
+
 float producer_delay = 10;
 
 
 
-/* readIdx is the index in the buffer of the next item to be retrieved */
+// next item to read
 int readIdx = 0;
-/* writeIdx is the index in the buffer of the next item to be inserted */
+
+//next item to insert
 int writeIdx = 0;
+
 /* Buffer empty condition corresponds to readIdx == writeIdx. Buffer full
    condition corresponds to (writeIdx + 1)%BUFFER_SIZE == readIdx */
 
-// changes when signal handler is called
+// changes when signal handler is called in order to correctly terminate process flushing file buffer
+// volatile is needed to avoid compiler optimizing this away
 volatile int keep_running = 1;
 
 void sig_handler(int signum) {
-  printf("Received signal %d, initiating graceful shutdown...\n", signum);
+  printf("Signal %d recieved, flushing file buffer and shutting down\n", signum);
   keep_running = 0; // Set the flag to stop threads
 }
 
-/* Consumer Code: the passed argument is not used */
+double generate_cauchy_random(double location, double scale) {
+  double u;
+  do {
+    u = (double)rand() / RAND_MAX;
+  } while (u == 0.0 || u == 1.0); // Avoid issues with tan(pi/2) or tan(-pi/2)
+
+  return location + scale * tan(M_PI * (u - 0.5));
+}
+
 static void *consumer(void *arg) {
   int item;
-
   while (keep_running) {
-    /* Enter critical section */
+
     pthread_mutex_lock(&mutex);
 
-    /* If the buffer is empty, wait for new data */
+    // empty buffer --> wait for data
     while (readIdx == writeIdx) {
       pthread_cond_wait(&is_data_left, &mutex);
     }
-    /* At this point data are available
-       Get the item from the buffer */
     item = buffer[readIdx];
     readIdx = (readIdx + 1) % buffer_size;
-    /* Signal availability of room in the buffer */
+
+    //wake up prod
     pthread_cond_signal(&is_space_left);
-    /* Exit critical section */
     pthread_mutex_unlock(&mutex);
-    usleep(100);
+#ifdef CAUCHY
+    double cauchy_rv = generate_cauchy_random(100,10000);
+    int wait_time = (int)(cauchy_rv>0?cauchy_rv:0);
+    //printf("Cauchy def\n");
+#else
+    int wait_time = 100; //fixed wait_time
+#endif
+    usleep(wait_time);
   }
-  /* Consume the item and take actions (e.g. return)*/
-  // ...
   return NULL;
 }
 
-/* Producer code. Passed argument is not used */
 static void *producer(void *arg) {
   int item = 0;
   while (keep_running) {
-    /* Produce a new item and take actions (e.g. return) */
-    //  ...
-    /* Enter critical section */
     pthread_mutex_lock(&mutex);
-    /* Wait for room availability */
+
+    // wait if no room available
     while ((writeIdx + 1) % buffer_size == readIdx) {
       pthread_cond_wait(&is_space_left, &mutex);
     }
-    /* At this point room is available
-       Put the item in the buffer */
     buffer[writeIdx] = item;
     writeIdx = (writeIdx + 1) % buffer_size;
-    /* Signal data avilability */
+    // wake up cons
     pthread_cond_signal(&is_data_left);
-    /* Exit critical section */
 
+    // copy into local var to
+    // be able to access delay outside of critical section
     int local_delay = producer_delay;
     pthread_mutex_unlock(&mutex);
-    usleep(local_delay);
+    usleep(local_delay);// dynamic delay of the producer, it's set by the actor
   }
-
   return NULL;
 }
 
+// implements simple control of buffer utilization
+// it's based on simple thresholds, this control is
+// similar to a bang-bang control in control theory
+// but instead of two outputs it changes the rate by a fixed percentage
 static void *naive_actor(void *arg) {
-  FILE *fp = fopen("buff_util.csv", "w"); // "a" to append to the file
-  // TODO: aggiungi controllo se file si apre
+  FILE *fp = fopen("buff_util.csv", "w");
+  if (fp == NULL) {
+    perror("Error opening output file");
+    exit(1);
+  }
   fprintf(fp, "percent,delay\n");
   while (keep_running) {
     pthread_mutex_lock(&mutex);
@@ -106,9 +127,11 @@ static void *naive_actor(void *arg) {
     pthread_mutex_unlock(&mutex);
 
     fprintf(fp, "%.2f,%d\n", percent, last_delay);
-    usleep(5000);
+    // Delay at which the control is carried out, if we set to run too often
+    // it will disrupt the producer as it will often contend for the shared lock
+    usleep(ACTOR_DELAY);
   }
-  //TODO FILE Ops
+  fflush(fp);
   fclose(fp);
   return NULL;
 }
@@ -119,14 +142,37 @@ double get_time_in_useconds() {
   return t.tv_sec*1e6 + t.tv_usec;
 }
 
+// PID version of the controller, actually the integral part is not needed
+// since the system does not show systematic error, the derivative is necessary
+// to dampen oscillations, the constants are read from a file
 static void *pid_actor(void *arg) {
-  float k_p=10000, k_i=0, k_d=10000;
+  //float k_p=10000, k_i=0, k_d=10000;
+  float k_p, k_i, k_d;
+  FILE *file_pid_constants;
+  file_pid_constants = fopen("pid_constants.txt", "r");
+  if (file_pid_constants == NULL) {
+    perror("Error opening pid_constants.txt");
+    exit(1);
+  }
+  if (fscanf(file_pid_constants, "%f,%f,%f", &k_p, &k_i, &k_d) == 3) {
+    printf("Successfully read PID constants:\n");
+    printf("k_p = %f\n", k_p);
+    printf("k_i = %f\n", k_i);
+    printf("k_d = %f\n", k_d);
+  } else {
+    printf("Error reading PID constants from pid_constants.txt. Proper format is 'float,float,float'\n");
+    exit(1);
+  }
+  fclose(file_pid_constants);
   FILE *fp = fopen("buff_util.csv", "w"); // "a" to append to the file
-  // TODO: aggiungi controllo se file si apre
+
+  if (fp == NULL) {
+    perror("Error opening output file");
+    exit(1);
+  }
   fprintf(fp, "percent,delay\n");
   float prev_error = 0.0;
   float integral = 0.0;
-  double last_time = get_time_in_useconds();
 
   while (keep_running) {
     pthread_mutex_lock(&mutex);
@@ -137,20 +183,18 @@ static void *pid_actor(void *arg) {
 
     integral += error;
     float derivative = (error - prev_error);
-    float output = k_p * error + k_d * derivative + k_i * integral ;// + k_i * integral + k_d * derivative  ;
+    float output = k_p * error + k_d * derivative + k_i * integral ;
     prev_error = error;
 
     producer_delay = producer_delay - (int)(output);
-    producer_delay = producer_delay<0 ? 0 : producer_delay;//clip if below 0
+    producer_delay = producer_delay<0 ? 0 : producer_delay; //clip if below 0
     int last_delay = producer_delay;
-
-
     pthread_mutex_unlock(&mutex);
-    //printf("%f\n",derivative);
+
+    // write buffer utilization and producer delay rate
     fprintf(fp, "%.2f,%d\n", percent, last_delay);
-    usleep(5000);
+    usleep(ACTOR_DELAY);
   }
-  //TODO FILE Ops
   fflush(fp);
   fclose(fp);
   return NULL;
@@ -181,11 +225,12 @@ int main(int argc, char *args[]) {
 
   pthread_create(&thread_prod, NULL, producer, NULL);
   pthread_create(&thread_cons, NULL, consumer, NULL);
-  pthread_create(&thread_actor, NULL, pid_actor, NULL);
+  pthread_create(&thread_actor, NULL, naive_actor, NULL);
 
-  pthread_join(thread_prod, NULL);
-  pthread_join(thread_cons, NULL);
   pthread_join(thread_actor, NULL);
+  exit(100);
+  pthread_join(thread_cons, NULL);
+  pthread_join(thread_prod, NULL);
 
   free(buffer);
   return 0;
