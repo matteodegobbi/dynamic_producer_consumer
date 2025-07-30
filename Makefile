@@ -6,6 +6,11 @@ SRC = main.c
 TARGET = main
 CAUCHY_TARGET = cauchy_main
 
+# Default to MODE=1 if not specified
+# MODE = 1 is the PID controller
+# MODE = 0 is the naive controller
+MODE ?= 1
+
 all: $(TARGET) $(CAUCHY_TARGET)
 
 
@@ -17,14 +22,14 @@ $(CAUCHY_TARGET): $(SRC)
 
 run-and-plot: $(TARGET)
 	@echo "Running ./main..."
-	@timeout 20s ./main 100000 || true
+	@timeout 1200s ./main 100000 $(MODE) || true
 	@echo "Finished or terminated ./main. Now plotting..."
 	@python plot_utilization.py
 
 cauchy-run-and-plot: $(CAUCHY_TARGET)
 	@echo "Running ./main..."
-	@timeout 20s ./cauchy_main 100000 || true
-	@echo "Finished or terminated ./main. Now plotting..."
+	@timeout 20s ./cauchy_main 100000 $(MODE) || true
+	@echo "Finished or terminated ./cauchy_main. Now plotting..."
 	@python plot_utilization.py
 
 clean:

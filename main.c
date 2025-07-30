@@ -10,6 +10,10 @@
 // set too low --> interferes with producer's lock
 // set too high --> control is too slow and buffer is empty or full
 #define ACTOR_DELAY 5000
+#define CONSUMER_DELAY 100
+
+#define CONSUMER_CAUCHY_MEDIAN 100
+#define CONSUMER_CAUCHY_SCALE 100
 
 pthread_mutex_t mutex;
 pthread_cond_t is_space_left, is_data_left;
@@ -20,7 +24,7 @@ pthread_cond_t is_space_left, is_data_left;
 int *buffer;
 int buffer_size; // read from argv
 
-float producer_delay = 10;
+float producer_delay = 1;
 
 
 
@@ -51,6 +55,7 @@ double generate_cauchy_random(double location, double scale) {
   return location + scale * tan(M_PI * (u - 0.5));
 }
 
+
 static void *consumer(void *arg) {
   int item;
   while (keep_running) {
@@ -68,12 +73,14 @@ static void *consumer(void *arg) {
     pthread_cond_signal(&is_space_left);
     pthread_mutex_unlock(&mutex);
 #ifdef CAUCHY
-    double cauchy_rv = generate_cauchy_random(100,10000);
-    int wait_time = (int)(cauchy_rv>0?cauchy_rv:0);
+    double cauchy_rv = generate_cauchy_random(CONSUMER_CAUCHY_MEDIAN,CONSUMER_CAUCHY_SCALE);
+    cauchy_rv = cauchy_rv > 1e7 ? 1e7 : cauchy_rv; // CLIP DELAY TO BE AT MOST 10s
+    int wait_time = (int)(cauchy_rv>0?cauchy_rv:0); // CLIP DELAY TO BE AT LEAST 0
     //printf("Cauchy def\n");
 #else
-    int wait_time = 100; //fixed wait_time
+    int wait_time = CONSUMER_DELAY; //fixed wait_time
 #endif
+
     usleep(wait_time);
   }
   return NULL;
@@ -93,8 +100,7 @@ static void *producer(void *arg) {
     // wake up cons
     pthread_cond_signal(&is_data_left);
 
-    // copy into local var to
-    // be able to access delay outside of critical section
+    // copy into local var to be able to access delay outside of the critical section
     int local_delay = producer_delay;
     pthread_mutex_unlock(&mutex);
     usleep(local_delay);// dynamic delay of the producer, it's set by the actor
@@ -119,11 +125,12 @@ static void *naive_actor(void *arg) {
     float percent = (float) count / (float) buffer_size;
     if (percent < 0.45) {
       producer_delay *= 0.8;
-      producer_delay += 1;
+      producer_delay += 0.1;// to avoid having delay==0
     } else if (percent > 0.55) {
       producer_delay *= 1.2;
     }
-    int last_delay = producer_delay;
+    producer_delay = producer_delay>1e7 ? 1e7 : producer_delay; //clip if above 10s
+    int last_delay = (int)producer_delay;
     pthread_mutex_unlock(&mutex);
 
     fprintf(fp, "%.2f,%d\n", percent, last_delay);
@@ -188,6 +195,7 @@ static void *pid_actor(void *arg) {
 
     producer_delay = producer_delay - (int)(output);
     producer_delay = producer_delay<0 ? 0 : producer_delay; //clip if below 0
+
     int last_delay = producer_delay;
     pthread_mutex_unlock(&mutex);
 
@@ -210,11 +218,13 @@ int main(int argc, char *args[]) {
 
   // The buffer length is passed as argument in order to be able
   // to test the effect of different buffer sizes
-  if (argc != 2) {
-    printf("Usage: prod_cons <buffer_size>\n");
+  if (argc != 3) {
+    printf("Usage: prod_cons <buffer_size> <mode>\n mode is either 0 for PID or 1 for naive\n");
     exit(1);
   }
+  int mode;
   sscanf(args[1], "%d", &buffer_size);
+  sscanf(args[2], "%d", &mode);
 
   buffer = calloc(buffer_size, sizeof(buffer[0]));
 
@@ -225,12 +235,16 @@ int main(int argc, char *args[]) {
 
   pthread_create(&thread_prod, NULL, producer, NULL);
   pthread_create(&thread_cons, NULL, consumer, NULL);
-  pthread_create(&thread_actor, NULL, naive_actor, NULL);
+  pthread_create(&thread_actor, NULL, mode?pid_actor:naive_actor, NULL);
 
   pthread_join(thread_actor, NULL);
-  exit(100);
-  pthread_join(thread_cons, NULL);
+  printf("joined actor\n");
+
   pthread_join(thread_prod, NULL);
+  printf("joined prod\n");
+
+  pthread_join(thread_cons, NULL);
+  printf("joined cons\n");
 
   free(buffer);
   return 0;
