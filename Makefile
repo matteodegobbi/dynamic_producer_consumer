@@ -22,7 +22,7 @@ $(CAUCHY_TARGET): $(SRC)
 
 run-and-plot: $(TARGET)
 	@echo "Running ./main..."
-	@timeout 1200s ./main 100000 $(MODE) || true
+	@timeout 20s ./main 1000000 $(MODE) || true
 	@echo "Finished or terminated ./main. Now plotting..."
 	@python plot_utilization.py
 
